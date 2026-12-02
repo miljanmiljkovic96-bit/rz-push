@@ -1,0 +1,9 @@
+{
+  "name": "radni-zadaci-push",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Salje push obavestenja radnicima i adminima (Radni zadaci).",
+  "scripts": { "start": "node send.mjs", "test": "node test.mjs" },
+  "dependencies": { "firebase-admin": "^12.7.0" }
+}
