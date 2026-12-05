@@ -6,11 +6,14 @@
 //   2. podsetnici (`notifyAt`) za zadatke dodeljene radniku
 //   3. novi slobodni zadaci: svim radnicima (hitan: poseban naslov; hitan dodeljen: „Hitan zadatak“ samo tom radniku)
 //   4. admin: radnik je preuzeo ili završio zadatak: svim adminima (osim onoga ko je to uradio)
+//   5. admin: radnik je ostavio komentar (pitanje): svim adminima
 // Da se ništa ne pošalje dvaput, upisuje se oznaka (`pushed`, `pushedNew`, `pushedNotifyAt`).
 
 export const SITE = "https://radni-zadaci.web.app/";
 const HOUR = 3600 * 1000;
 const GROUP_WINDOW = 8 * HOUR; // novi zadaci u ovom roku, dok prethodni nije otvoren, idu kao jedno obaveštenje sa brojem
+
+const QUICK_REPLIES = ["Pomoć lidera", "Pomoć kolege", "Easy peasy!", "Help from team leader", "Help from a colleague"];
 
 const NOTIF_TEXT = {
   assigned: (n) => `${n} vam je dodelio/la zadatak`,
@@ -91,7 +94,17 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
   const acts = await db.collection("activity").where("at", ">=", since).get();
   acts.forEach((doc) => {
     const d = doc.data();
-    if ((d.type !== "completed" && d.type !== "claimed") || d.pushed === true) return;
+    if (d.pushed === true) return;
+    if (d.type === "comment") { // pitanje radnika adminu (kratki odgovori poput „Easy peasy!” se ne računaju)
+      if (!d.details || QUICK_REPLIES.includes(d.details)) return;
+      outbox.push({
+        to: { role: "admin" }, exclude: d.actorId, onlyWorkerActor: d.actorId,
+        title: "💬 Komentar radnika", body: `${d.actorName || "Radnik"}: ${String(d.details).slice(0, 120)}`,
+        tag: `adm-${doc.id}`, taskId: d.taskId, mark: { ref: doc.ref, data: { pushed: true } },
+      });
+      return;
+    }
+    if (d.type !== "completed" && d.type !== "claimed") return;
     const done = d.type === "completed";
     outbox.push({
       to: { role: "admin" }, exclude: d.actorId,
@@ -129,6 +142,11 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
       } else log(`Slanje nije uspelo (${code})`);
     });
   };
+  // Komentar koji je napisao admin nije „pitanje radnika”: samo se označi kao obrađen
+  for (let i = outbox.length - 1; i >= 0; i--) {
+    const ev = outbox[i];
+    if (ev.onlyWorkerActor && roles.get(ev.onlyWorkerActor) !== "worker") { await ev.mark.ref.update(ev.mark.data); outbox.splice(i, 1); }
+  }
   const recipients = (ev) => (ev.to.uids || [...roles].filter(([, r]) => r === ev.to.role).map(([id]) => id))
     .filter((id) => roles.has(id) && id !== ev.exclude);
 
