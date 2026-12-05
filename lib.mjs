@@ -13,7 +13,8 @@ export const SITE = "https://radni-zadaci.web.app/";
 const HOUR = 3600 * 1000;
 const GROUP_WINDOW = 8 * HOUR; // novi zadaci u ovom roku, dok prethodni nije otvoren, idu kao jedno obaveštenje sa brojem
 
-const QUICK_REPLIES = ["Pomoć lidera", "Pomoć kolege", "Easy peasy!", "Help from team leader", "Help from a colleague"];
+// Ocene težine posle završetka zadatka nisu pitanja adminu
+const QUICK_REPLIES = ["Easy peasy!", "Osrednje", "Pretežak", "So-so", "Too hard"];
 
 const NOTIF_TEXT = {
   assigned: (n) => `${n} vam je dodelio/la zadatak`,
@@ -95,7 +96,7 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
   acts.forEach((doc) => {
     const d = doc.data();
     if (d.pushed === true) return;
-    if (d.type === "comment") { // pitanje radnika adminu (kratki odgovori poput „Easy peasy!” se ne računaju)
+    if (d.type === "comment") { // pitanje radnika adminu (ocene težine se ne računaju)
       if (!d.details || QUICK_REPLIES.includes(d.details)) return;
       outbox.push({
         to: { role: "admin" }, exclude: d.actorId, onlyWorkerActor: d.actorId,
@@ -163,15 +164,19 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
     }
   }
   const summarized = new Set(summaries.keys());
+  // Broj za ikonicu aplikacije: nepročitana obaveštenja (+ slobodni zadaci za radnike), najmanje 1
+  const badgeFor = (uid) => String(Math.max(1, (poolNotif.get(uid) || []).length + (roles.get(uid) === "worker" ? poolVol.length : 0)));
 
   for (const ev of outbox) {
     const uids = recipients(ev).filter((id) => !(ev.group && summarized.has(id)));
-    await deliver(uids.flatMap((id) => tokens.get(id) || []), { title: ev.title, body: ev.body, tag: ev.tag, url: url(ev.taskId) });
+    const byBadge = new Map(); // isti broj na ikonici -> jedno slanje svima
+    for (const id of uids) { const b = badgeFor(id); byBadge.set(b, [...(byBadge.get(b) || []), ...(tokens.get(id) || [])]); }
+    for (const [badge, targets] of byBadge) await deliver(targets, { title: ev.title, body: ev.body, tag: ev.tag, url: url(ev.taskId), badge });
     await ev.mark.ref.update(ev.mark.data); // označi i kad nema tokena, da se ne gomila
   }
   for (const [uid, c] of summaries) {
     const body = [c.hot ? `Hitnih: ${c.hot}` : "", c.rest ? `Običnih: ${c.rest}` : ""].filter(Boolean).join(" · ");
-    await deliver(tokens.get(uid) || [], { title: `Novih obaveštenja: ${c.hot + c.rest}`, body, tag: "rz-sum", url: `${SITE}#/moji` });
+    await deliver(tokens.get(uid) || [], { title: `Novih obaveštenja: ${c.hot + c.rest}`, body, tag: "rz-sum", url: `${SITE}#/moji`, badge: String(c.hot + c.rest) });
   }
   log(`Obrađeno ${outbox.length} događaja, poslato ${sent} poruka.`);
   return { sent, events: outbox.length };
