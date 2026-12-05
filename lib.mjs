@@ -10,6 +10,7 @@
 
 export const SITE = "https://radni-zadaci.web.app/";
 const HOUR = 3600 * 1000;
+const GROUP_WINDOW = 8 * HOUR; // novi zadaci u ovom roku, dok prethodni nije otvoren, idu kao jedno obaveštenje sa brojem
 
 const NOTIF_TEXT = {
   assigned: (n) => `${n} vam je dodelio/la zadatak`,
@@ -22,23 +23,32 @@ const millis = (ts) => (ts && typeof ts.toMillis === "function" ? ts.toMillis() 
 
 export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.log }) {
   const since = Timestamp.fromMillis(now - 3 * HOUR);
+  const sinceGroup = Timestamp.fromMillis(now - GROUP_WINDOW);
+  const poolNotif = new Map(); // uid -> [{ urgent }] nepročitana obaveštenja (i već poslata) u poslednjih 8 h
+  const poolVol = []; // [{ urgent }] slobodni zadaci iz poslednjih 8 h koji su još slobodni
+  const urgentOf = {}; // taskId -> bool (keš)
+  const isUrgentTask = async (taskId) => {
+    if (!taskId) return false;
+    if (!(taskId in urgentOf)) {
+      try { const t = await db.collection("tasks").doc(taskId).get(); urgentOf[taskId] = !!(t.exists && t.data().priority === "high"); } catch { urgentOf[taskId] = false; }
+    }
+    return urgentOf[taskId];
+  };
   const outbox = []; // { to: {uids}|{role}, exclude, title, body, tag, taskId, mark: {ref, data} }
 
   // 1) Obaveštenja za radnike i admine
-  const notifs = await db.collection("notifications").where("at", ">=", since).get();
+  const notifs = await db.collection("notifications").where("at", ">=", sinceGroup).get();
   const pending = [];
   notifs.forEach((doc) => {
     const d = doc.data();
-    if (d.read !== false || d.pushed === true || !d.toUid) return;
-    if (!NOTIF_TEXT[d.type]) return;
+    if (d.read !== false || !d.toUid || !NOTIF_TEXT[d.type]) return;
     pending.push({ doc, d });
   });
   for (const { doc, d } of pending) {
     // Hitan zadatak dodeljen radniku dobija posebno obaveštenje
-    let urgent = false;
-    if (d.type === "assigned" && d.taskId) {
-      try { const t = await db.collection("tasks").doc(d.taskId).get(); urgent = !!(t.exists && t.data().priority === "high"); } catch { /* običan tekst */ }
-    }
+    const urgent = d.type === "assigned" && (await isUrgentTask(d.taskId));
+    poolNotif.set(d.toUid, [...(poolNotif.get(d.toUid) || []), { urgent }]);
+    if (d.pushed === true) continue;
     outbox.push({
       to: { uids: [d.toUid] },
       title: urgent ? "🔴 Hitan zadatak" : NOTIF_TEXT[d.type](d.fromName || "Admin"),
@@ -62,11 +72,13 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
   });
 
   // 3) Novi slobodni zadaci
-  const fresh = await db.collection("tasks").where("createdAt", ">=", since).get();
+  const fresh = await db.collection("tasks").where("createdAt", ">=", sinceGroup).get();
   fresh.forEach((doc) => {
     const d = doc.data();
-    if (d.assignmentType !== "volunteer" || d.assignedTo || d.status === "done" || d.pushedNew === true) return;
+    if (d.assignmentType !== "volunteer" || d.assignedTo || d.status === "done") return;
     const urgent = d.priority === "high";
+    poolVol.push({ urgent });
+    if (d.pushedNew === true) return;
     outbox.push({
       to: { role: "worker" },
       title: urgent ? "🔴 Hitan zadatak (slobodan)" : "Novi slobodan zadatak",
@@ -120,22 +132,28 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
   const recipients = (ev) => (ev.to.uids || [...roles].filter(([, r]) => r === ev.to.role).map(([id]) => id))
     .filter((id) => roles.has(id) && id !== ev.exclude);
 
-  // Ako je jednom radniku stiglo više novih zadataka odjednom (npr. nije ulazio par dana),
+  // Ako radnik još nije otvorio prethodne (npr. nije ulazio par dana), a stigao je novi zadatak u roku od 8 h,
   // dobija jedno obaveštenje sa brojem hitnih i običnih umesto po jedno za svaki.
-  const perUser = new Map(); // uid -> [group events]
+  const perUser = new Map(); // uid -> nova obaveštenja (grupisana vrsta)
   for (const ev of outbox) if (ev.group) for (const uid of recipients(ev)) perUser.set(uid, [...(perUser.get(uid) || []), ev]);
-  const summarized = new Set([...perUser].filter(([, l]) => l.length >= 2).map(([uid]) => uid));
+  const summaries = new Map(); // uid -> { hot, rest }
+  for (const uid of perUser.keys()) {
+    const pool = [...(poolNotif.get(uid) || []), ...(roles.get(uid) === "worker" ? poolVol : [])];
+    if (pool.length >= 2) {
+      const hot = pool.filter((p) => p.urgent).length;
+      summaries.set(uid, { hot, rest: pool.length - hot });
+    }
+  }
+  const summarized = new Set(summaries.keys());
 
   for (const ev of outbox) {
     const uids = recipients(ev).filter((id) => !(ev.group && summarized.has(id)));
     await deliver(uids.flatMap((id) => tokens.get(id) || []), { title: ev.title, body: ev.body, tag: ev.tag, url: url(ev.taskId) });
     await ev.mark.ref.update(ev.mark.data); // označi i kad nema tokena, da se ne gomila
   }
-  for (const uid of summarized) {
-    const list = perUser.get(uid);
-    const hot = list.filter((e) => e.group.urgent).length, rest = list.length - hot;
-    const body = [hot ? `Hitnih: ${hot}` : "", rest ? `Običnih: ${rest}` : ""].filter(Boolean).join(" · ");
-    await deliver(tokens.get(uid) || [], { title: `Novih obaveštenja: ${list.length}`, body, tag: "rz-sum", url: `${SITE}#/moji` });
+  for (const [uid, c] of summaries) {
+    const body = [c.hot ? `Hitnih: ${c.hot}` : "", c.rest ? `Običnih: ${c.rest}` : ""].filter(Boolean).join(" · ");
+    await deliver(tokens.get(uid) || [], { title: `Novih obaveštenja: ${c.hot + c.rest}`, body, tag: "rz-sum", url: `${SITE}#/moji` });
   }
   log(`Obrađeno ${outbox.length} događaja, poslato ${sent} poruka.`);
   return { sent, events: outbox.length };
