@@ -43,7 +43,7 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
       to: { uids: [d.toUid] },
       title: urgent ? "🔴 Hitan zadatak" : NOTIF_TEXT[d.type](d.fromName || "Admin"),
       body: urgent ? `Dodeljen je vama: ${d.taskTitle || ""}` : d.taskTitle || "",
-      tag: doc.id, taskId: d.taskId, mark: { ref: doc.ref, data: { pushed: true } },
+      tag: doc.id, taskId: d.taskId, mark: { ref: doc.ref, data: { pushed: true } }, group: { urgent },
     });
   }
 
@@ -70,8 +70,8 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
     outbox.push({
       to: { role: "worker" },
       title: urgent ? "🔴 Hitan zadatak (slobodan)" : "Novi slobodan zadatak",
-      body: urgent ? `Slobodan je, nije ničiji. Nađi ga u tabu Slobodni zadaci: ${d.title || ""}` : d.title || "",
-      tag: `vol-${doc.id}`, taskId: doc.id, mark: { ref: doc.ref, data: { pushedNew: true } },
+      body: urgent ? `Slobodan je. ${d.title || ""}` : d.title || "",
+      tag: `vol-${doc.id}`, taskId: doc.id, mark: { ref: doc.ref, data: { pushedNew: true } }, group: { urgent },
     });
   });
 
@@ -102,26 +102,40 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
   });
 
   let sent = 0;
+  const deliver = async (targets, data) => {
+    if (!targets.length) return;
+    const res = await fcm.sendEachForMulticast({
+      tokens: targets.map((x) => x.token), data,
+      webpush: { headers: { Urgency: "high", TTL: "86400" } },
+    });
+    res.responses.forEach((r, i) => {
+      if (r.success) { sent++; return; }
+      const code = (r.error && r.error.code) || "";
+      // Telefon se odjavio ili je token istekao: briše se da ne smeta.
+      if (/registration-token-not-registered|invalid-registration-token|invalid-argument/.test(code)) {
+        targets[i].ref.delete().catch(() => {});
+      } else log(`Slanje nije uspelo (${code})`);
+    });
+  };
+  const recipients = (ev) => (ev.to.uids || [...roles].filter(([, r]) => r === ev.to.role).map(([id]) => id))
+    .filter((id) => roles.has(id) && id !== ev.exclude);
+
+  // Ako je jednom radniku stiglo više novih zadataka odjednom (npr. nije ulazio par dana),
+  // dobija jedno obaveštenje sa brojem hitnih i običnih umesto po jedno za svaki.
+  const perUser = new Map(); // uid -> [group events]
+  for (const ev of outbox) if (ev.group) for (const uid of recipients(ev)) perUser.set(uid, [...(perUser.get(uid) || []), ev]);
+  const summarized = new Set([...perUser].filter(([, l]) => l.length >= 2).map(([uid]) => uid));
+
   for (const ev of outbox) {
-    let uids = ev.to.uids || [...roles].filter(([, r]) => r === ev.to.role).map(([id]) => id);
-    uids = uids.filter((id) => roles.has(id) && id !== ev.exclude);
-    const targets = uids.flatMap((id) => tokens.get(id) || []);
-    if (targets.length) {
-      const res = await fcm.sendEachForMulticast({
-        tokens: targets.map((x) => x.token),
-        data: { title: ev.title, body: ev.body, tag: ev.tag, url: url(ev.taskId) },
-        webpush: { headers: { Urgency: "high", TTL: "86400" } },
-      });
-      res.responses.forEach((r, i) => {
-        if (r.success) { sent++; return; }
-        const code = (r.error && r.error.code) || "";
-        // Telefon se odjavio ili je token istekao: briše se da ne smeta.
-        if (/registration-token-not-registered|invalid-registration-token|invalid-argument/.test(code)) {
-          targets[i].ref.delete().catch(() => {});
-        } else log(`Slanje nije uspelo (${code})`);
-      });
-    }
+    const uids = recipients(ev).filter((id) => !(ev.group && summarized.has(id)));
+    await deliver(uids.flatMap((id) => tokens.get(id) || []), { title: ev.title, body: ev.body, tag: ev.tag, url: url(ev.taskId) });
     await ev.mark.ref.update(ev.mark.data); // označi i kad nema tokena, da se ne gomila
+  }
+  for (const uid of summarized) {
+    const list = perUser.get(uid);
+    const hot = list.filter((e) => e.group.urgent).length, rest = list.length - hot;
+    const body = [hot ? `Hitnih: ${hot}` : "", rest ? `Običnih: ${rest}` : ""].filter(Boolean).join(" · ");
+    await deliver(tokens.get(uid) || [], { title: `Novih obaveštenja: ${list.length}`, body, tag: "rz-sum", url: `${SITE}#/moji` });
   }
   log(`Obrađeno ${outbox.length} događaja, poslato ${sent} poruka.`);
   return { sent, events: outbox.length };
