@@ -165,21 +165,21 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
   const recipients = (ev) => (ev.to.uids || [...roles].filter(([, r]) => r === ev.to.role).map(([id]) => id))
     .filter((id) => roles.has(id) && id !== ev.exclude);
 
-  // Ako radnik još nije otvorio prethodne (npr. nije ulazio par dana), a stigao je novi zadatak u roku od 8 h,
-  // dobija jedno obaveštenje sa brojem hitnih i običnih umesto po jedno za svaki.
+  // Svako obaveštenje stiže pojedinačno, sa nazivom svog zadatka. Samo ako ih je u istom krugu više od 3
+  // (npr. admin je odjednom napravio mnogo zadataka), radnik dobija jedno obaveštenje sa brojem.
   const perUser = new Map(); // uid -> nova obaveštenja (grupisana vrsta)
   for (const ev of outbox) if (ev.group) for (const uid of recipients(ev)) perUser.set(uid, [...(perUser.get(uid) || []), ev]);
   const summaries = new Map(); // uid -> { hot, rest }
-  for (const uid of perUser.keys()) {
-    const pool = [...(poolNotif.get(uid) || []), ...(roles.get(uid) === "worker" ? poolVol : [])];
-    if (pool.length >= 2) {
-      const hot = pool.filter((p) => p.urgent).length;
-      summaries.set(uid, { hot, rest: pool.length - hot });
+  for (const [uid, evs] of perUser) {
+    if (evs.length > 3) {
+      const hot = evs.filter((e) => e.group.urgent).length;
+      summaries.set(uid, { hot, rest: evs.length - hot });
     }
   }
   const summarized = new Set(summaries.keys());
-  // Broj za ikonicu aplikacije: nepročitana obaveštenja (+ slobodni zadaci za radnike), najmanje 1
-  const badgeFor = (uid) => String(Math.max(1, (poolNotif.get(uid) || []).length + (roles.get(uid) === "worker" ? poolVol.length : 0)));
+  // Broj za ikonicu aplikacije: nepročitana obaveštenja + novi slobodni zadaci iz ovog kruga, najmanje 1
+  const newFree = (uid) => (perUser.get(uid) || []).filter((e) => String(e.tag).startsWith("vol-")).length;
+  const badgeFor = (uid) => String(Math.max(1, (poolNotif.get(uid) || []).length + newFree(uid)));
 
   for (const ev of outbox) {
     const uids = recipients(ev).filter((id) => !(ev.group && summarized.has(id)));
