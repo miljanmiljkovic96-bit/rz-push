@@ -54,6 +54,9 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
     pending.push({ doc, d });
   });
   for (const { doc, d } of pending) {
+    // Zastarelo: zadatak je obrisan ili završen (komentar na završenom zadatku ostaje važan)
+    const st = (await taskInfo(d.taskId)).status;
+    if (st === "deleted" || (st === "done" && d.type !== "comment")) continue;
     // Hitan zadatak dodeljen radniku dobija posebno obaveštenje
     const urgent = d.type === "assigned" && (await isUrgentTask(d.taskId));
     poolNotif.set(d.toUid, [...(poolNotif.get(d.toUid) || []), { urgent }]);
@@ -63,6 +66,7 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
       title: urgent ? "🔴 Hitan zadatak" : NOTIF_TEXT[d.type](d.fromName || "Admin"),
       body: urgent ? `Dodeljen je vama: ${d.taskTitle || ""}` : d.taskTitle || "",
       tag: doc.id, taskId: d.taskId, mark: { ref: doc.ref, data: { pushed: true } }, group: { urgent },
+      open: d.type === "comment", // samo komentar vodi do zadatka, ostalo samo otvara aplikaciju
     });
   }
 
@@ -77,6 +81,7 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
     outbox.push({
       to: { uids: [d.assignedTo] }, title: "Podsetnik za zadatak", body: d.title || "",
       tag: `rz-rem-${d.assignedTo}-${doc.id}-${m}`, taskId: doc.id, mark: { ref: doc.ref, data: { pushedNotifyAt: m } },
+      open: false,
     });
   });
 
@@ -93,6 +98,7 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
       title: urgent ? "🔴 Hitan zadatak (slobodan)" : "Novi slobodan zadatak",
       body: urgent ? `Slobodan je. ${d.title || ""}` : d.title || "",
       tag: `vol-${doc.id}`, taskId: doc.id, mark: { ref: doc.ref, data: { pushedNew: true } }, group: { urgent },
+      open: false,
     });
   });
 
@@ -179,12 +185,12 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
     const uids = recipients(ev).filter((id) => !(ev.group && summarized.has(id)));
     const byBadge = new Map(); // isti broj na ikonici -> jedno slanje svima
     for (const id of uids) { const b = badgeFor(id); byBadge.set(b, [...(byBadge.get(b) || []), ...(tokens.get(id) || [])]); }
-    for (const [badge, targets] of byBadge) await deliver(targets, { title: ev.title, body: ev.body, tag: ev.tag, url: url(ev.taskId), badge });
+    for (const [badge, targets] of byBadge) await deliver(targets, { title: ev.title, body: ev.body, tag: ev.tag, url: ev.open === false ? SITE : url(ev.taskId), badge });
     await ev.mark.ref.update(ev.mark.data); // označi i kad nema tokena, da se ne gomila
   }
   for (const [uid, c] of summaries) {
     const body = [c.hot ? `Hitnih: ${c.hot}` : "", c.rest ? `Običnih: ${c.rest}` : ""].filter(Boolean).join(" · ");
-    await deliver(tokens.get(uid) || [], { title: `Novih obaveštenja: ${c.hot + c.rest}`, body, tag: "rz-sum", url: `${SITE}#/moji`, badge: String(c.hot + c.rest) });
+    await deliver(tokens.get(uid) || [], { title: `Novih obaveštenja: ${c.hot + c.rest}`, body, tag: "rz-sum", url: SITE, badge: String(c.hot + c.rest) });
   }
   log(`Obrađeno ${outbox.length} događaja, poslato ${sent} poruka.`);
   return { sent, events: outbox.length };
