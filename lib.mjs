@@ -16,6 +16,9 @@ const GROUP_WINDOW = 8 * HOUR; // novi zadaci u ovom roku, dok prethodni nije ot
 // Ocene težine posle završetka zadatka nisu pitanja adminu
 const QUICK_REPLIES = ["Easy peasy!", "Osrednje", "Pretežak", "So-so", "Too hard"];
 
+// Status zadatka u poruci adminu: da zna da li treba odgovoriti ili je već rešeno
+const STATUS_TEXT = { todo: "čeka", blocked: "čeka", in_progress: "u toku", done: "završen", deleted: "obrisan" };
+
 const NOTIF_TEXT = {
   assigned: (n) => `${n} vam je dodelio/la zadatak`,
   comment: (n) => `${n} je komentarisao/la`,
@@ -30,14 +33,16 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
   const sinceGroup = Timestamp.fromMillis(now - GROUP_WINDOW);
   const poolNotif = new Map(); // uid -> [{ urgent }] nepročitana obaveštenja (i već poslata) u poslednjih 8 h
   const poolVol = []; // [{ urgent }] slobodni zadaci iz poslednjih 8 h koji su još slobodni
-  const urgentOf = {}; // taskId -> bool (keš)
-  const isUrgentTask = async (taskId) => {
-    if (!taskId) return false;
-    if (!(taskId in urgentOf)) {
-      try { const t = await db.collection("tasks").doc(taskId).get(); urgentOf[taskId] = !!(t.exists && t.data().priority === "high"); } catch { urgentOf[taskId] = false; }
+  const infoOf = {}; // taskId -> { urgent, status } (keš)
+  const taskInfo = async (taskId) => {
+    if (!taskId) return { urgent: false, status: null };
+    if (!(taskId in infoOf)) {
+      try { const t = await db.collection("tasks").doc(taskId).get(); infoOf[taskId] = t.exists ? { urgent: t.data().priority === "high", status: t.data().status || null } : { urgent: false, status: "deleted" }; }
+      catch { infoOf[taskId] = { urgent: false, status: null }; }
     }
-    return urgentOf[taskId];
+    return infoOf[taskId];
   };
+  const isUrgentTask = async (taskId) => (await taskInfo(taskId)).urgent;
   const outbox = []; // { to: {uids}|{role}, exclude, title, body, tag, taskId, mark: {ref, data} }
 
   // 1) Obaveštenja za radnike i admine
@@ -93,19 +98,22 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
 
   // 4) Admin: radnik je preuzeo ili završio zadatak
   const acts = await db.collection("activity").where("at", ">=", since).get();
-  acts.forEach((doc) => {
+  const actDocs = [];
+  acts.forEach((doc) => actDocs.push(doc));
+  for (const doc of actDocs) {
     const d = doc.data();
-    if (d.pushed === true) return;
+    if (d.pushed === true) continue;
     if (d.type === "comment") { // pitanje radnika adminu (ocene težine se ne računaju)
-      if (!d.details || QUICK_REPLIES.includes(d.details)) return;
+      if (!d.details || QUICK_REPLIES.includes(d.details)) continue;
+      const st = STATUS_TEXT[(await taskInfo(d.taskId)).status];
       outbox.push({
         to: { role: "admin" }, exclude: d.actorId, onlyWorkerActor: d.actorId,
-        title: "💬 Komentar radnika", body: `${d.actorName || "Radnik"}: ${String(d.details).slice(0, 120)}`,
+        title: "💬 Komentar radnika", body: `${d.actorName || "Radnik"}: ${String(d.details).slice(0, 120)}${st ? ` (zadatak: ${st})` : ""}`,
         tag: `adm-${doc.id}`, taskId: d.taskId, mark: { ref: doc.ref, data: { pushed: true } },
       });
-      return;
+      continue;
     }
-    if (d.type !== "completed" && d.type !== "claimed") return;
+    if (d.type !== "completed" && d.type !== "claimed") continue;
     const done = d.type === "completed";
     outbox.push({
       to: { role: "admin" }, exclude: d.actorId,
@@ -113,7 +121,7 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
       body: `${d.actorName || "Radnik"} je ${done ? "završio/la" : "preuzeo/la"} zadatak: ${d.taskTitle || ""}`,
       tag: `adm-${doc.id}`, taskId: d.taskId, mark: { ref: doc.ref, data: { pushed: true } },
     });
-  });
+  }
 
   if (!outbox.length) { log("Nema novih obaveštenja."); return { sent: 0, events: 0 }; }
 
