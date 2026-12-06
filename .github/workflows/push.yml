@@ -9,11 +9,11 @@ concurrency:
 permissions:
   contents: read
   actions: write
-# GitHub zakazane akcije pokreće tek na ~45 min; zato jedno pokretanje radi ~50 min i proverava na svaka 3 min (send.mjs).
+# GitHub zakazane akcije pokreće tek na ~45 min; zato jedno pokretanje radi ~5,5 h i proverava na svaka 3 min (send.mjs).
 jobs:
   send:
     runs-on: ubuntu-latest
-    timeout-minutes: 56
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,6 +22,7 @@ jobs:
       - run: npm install --omit=dev --no-audit --no-fund
       - run: node send.mjs
         env:
+          RZ_TOTAL_MS: "20400000"
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
   # GitHub gasi zakazane akcije posle 60 dana bez aktivnosti u javnom repou; ovo to sprečava.
   keepalive:
