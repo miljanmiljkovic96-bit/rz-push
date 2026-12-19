@@ -4,7 +4,7 @@
 // Šta se šalje (isto kao što aplikacija pokazuje dok je otvorena):
 //   1. obaveštenja iz kolekcije `notifications` (zadatak dodeljen, komentar, vraćen u rad)
 //   2. podsetnici (`notifyAt`) za zadatke dodeljene radniku
-//   3. novi slobodni zadaci: svim radnicima (hitan: poseban naslov; hitan dodeljen: „Hitan zadatak“ samo tom radniku)
+//   3. novi slobodni zadaci: svim radnicima (zakazani tek kad dođe zakazano vreme) (hitan: poseban naslov; hitan dodeljen: „Hitan zadatak“ samo tom radniku)
 //   4. admin: radnik je preuzeo ili završio zadatak: svim adminima (osim onoga ko je to uradio)
 //   5. admin: radnik je ostavio komentar (pitanje): svim adminima
 // Da se ništa ne pošalje dvaput, upisuje se oznaka (`pushed`, `pushedNew`, `pushedNotifyAt`).
@@ -85,11 +85,18 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
     });
   });
 
-  // 3) Novi slobodni zadaci
+  // 3) Novi slobodni zadaci. Zakazan zadatak (obaveštenje u budućnosti) ide radnicima tek kad to vreme dođe.
   const fresh = await db.collection("tasks").where("createdAt", ">=", sinceGroup).get();
-  fresh.forEach((doc) => {
+  const sched = await db.collection("tasks")
+    .where("notifyAt", ">=", sinceGroup).where("notifyAt", "<=", Timestamp.fromMillis(now)).get();
+  const seenIds = new Set();
+  const addFree = (doc) => {
+    if (seenIds.has(doc.id)) return;
+    seenIds.add(doc.id);
     const d = doc.data();
     if (d.assignmentType !== "volunteer" || d.assignedTo || d.status === "done") return;
+    const at = millis(d.notifyAt);
+    if (at != null && at > now) return; // zakazano: još nije vreme
     const urgent = d.priority === "high";
     poolVol.push({ urgent });
     if (d.pushedNew === true) return;
@@ -100,7 +107,9 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
       tag: `vol-${doc.id}`, taskId: doc.id, mark: { ref: doc.ref, data: { pushedNew: true } }, group: { urgent },
       open: false,
     });
-  });
+  };
+  fresh.forEach(addFree);
+  sched.forEach(addFree);
 
   // 4) Admin: radnik je preuzeo ili završio zadatak
   const acts = await db.collection("activity").where("at", ">=", since).get();
@@ -133,10 +142,12 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
 
   // Primaoci: aktivni korisnici i tokeni telefona
   const roles = new Map();
-  (await db.collection("users").where("active", "==", true).get()).forEach((u) => roles.set(u.id, u.data().role === "admin" ? "admin" : "worker"));
+  const known = new Set(); // svi postojeći nalozi (i deaktivirani)
+  (await db.collection("users").get()).forEach((u) => { known.add(u.id); if (u.data().active === true) roles.set(u.id, u.data().role === "admin" ? "admin" : "worker"); });
   const tokens = new Map(); // uid -> [{ token, ref }]
   (await db.collection("pushTokens").get()).forEach((t) => {
     const uid = t.data().uid;
+    if (!known.has(uid)) { t.ref.delete().catch(() => {}); return; } // nalog je obrisan: telefon se više ne vodi
     if (!tokens.has(uid)) tokens.set(uid, []);
     tokens.get(uid).push({ token: t.id, ref: t.ref });
   });
