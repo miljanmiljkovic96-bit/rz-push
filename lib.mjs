@@ -8,6 +8,7 @@
 //   4. admin: radnik je preuzeo ili završio zadatak: svim adminima (osim onoga ko je to uradio)
 //   5. admin: radnik je ostavio komentar (pitanje): svim adminima
 //   6. ponavljajući zadaci: u izabrane dane i sate pravi se novi zadatak (kolekcija `recurring`)
+//   8. kazna: minus 2 boda kad zadatak nije urađen do roka (slobodan: svi radnici, lično dodeljen: samo zadužen)
 //   7. mali podsetnik radniku ako zadatak nije završen 3 dana po prispeću (upis u istoriju)
 // Da se ništa ne pošalje dvaput, upisuje se oznaka (`pushed`, `pushedNew`, `pushedNotifyAt`).
 
@@ -24,6 +25,7 @@ const STATUS_TEXT = { todo: "čeka", blocked: "čeka", in_progress: "u toku", do
 const DAY = 24 * HOUR;
 const FOLLOWUP_HINT = "Ako je potrebna neka pomoć, možeš se obratiti svom lideru.";
 const REPEAT_ACTOR = "🔁 Ponavljanje";
+const PENALTY_FROM = "2026-12-25"; // kazne važe za rokove od ovog dana (raniji rokovi se ne diraju)
 let lastSlow = 0; // sporije provere (podsetnik posle 3 dana) rade na svakih ~30 min
 
 // Dan u nedelji (1 = ponedeljak), datum i sat po vremenu u Beogradu
@@ -117,6 +119,59 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
         at: stamp, from: "", to: d.assignedName || "", details: `Mali podsetnik za zadatak. ${FOLLOWUP_HINT}`, pushed: true,
       });
       log(`Podsetnik posle 3 dana: „${d.title}”.`);
+    }
+
+    // 0c) Kazna: zadatak sa rokom koji nije urađen do kraja tog dana. Upis u istoriju (`penalty`), jednom po zadatku i radniku.
+    const dueSnap = await db.collection("tasks")
+      .where("dueDate", ">=", Timestamp.fromMillis(now - 14 * DAY))
+      .where("dueDate", "<=", Timestamp.fromMillis(now)).get();
+    const dueDocs = [];
+    dueSnap.forEach((x) => dueDocs.push(x));
+    // Admin je pomerio rok: ranije upisane kazne za taj zadatak se brišu (penaltyChecked pamti rok za koji je kazna data).
+    const ymdOf = (d) => new Date(millis(d.dueDate)).toISOString().slice(0, 10);
+    const penSnap = await db.collection("tasks").where("penalized", "==", true).get();
+    const penDocs = [];
+    penSnap.forEach((x) => penDocs.push(x));
+    for (const x of penDocs) {
+      const d = x.data();
+      if (d.dueDate && d.penaltyChecked === ymdOf(d)) {
+        if (millis(d.dueDate) < now - 45 * DAY) await x.ref.update({ penalized: false }); // staro, više se ne proverava
+        continue;
+      }
+      for (const uid of d.penalizedUids || []) await db.collection("activity").doc(`pen-${x.id}-${uid}`).delete();
+      await x.ref.update({ penalized: false, penalizedUids: [], penaltyChecked: "" });
+      log(`Kazne poništene (rok pomeren): „${d.title}”.`);
+      x.revoked = true;
+    }
+    let workers = null; // uid -> { name } aktivni radnici (učitava se samo ako ima šta da se kazni)
+    for (const x of dueDocs) {
+      const d = x.data();
+      const ymd = ymdOf(d); // rok je upisan kao ponoć UTC tog dana
+      if (d.penaltyChecked === ymd) continue; // za ovaj rok je već proveravano
+      if (ymd < PENALTY_FROM || bn.date <= ymd) continue; // pre početka kazni ili rok još nije prošao
+      const notifyMs = millis(d.notifyAt);
+      if (notifyMs != null && notifyMs > now) continue; // zakazan zadatak još nije stigao radnicima
+      const doneMs = d.status === "done" ? millis(d.completedAt) : null;
+      let penalizedUids = [];
+      const late = d.status !== "done" || (doneMs != null && belgradeNow(doneMs).date > ymd);
+      if (late) {
+        if (!workers) {
+          workers = new Map();
+          (await db.collection("users").get()).forEach((u) => { const v = u.data(); if (v.active === true && v.role === "worker") workers.set(u.id, { name: v.name || "" }); });
+        }
+        const targets = d.assignedTo ? (workers.has(d.assignedTo) ? [d.assignedTo] : []) : d.assignmentType === "volunteer" ? [...workers.keys()] : [];
+        const at = Timestamp.fromMillis(Math.min(now, millis(d.dueDate) + DAY)); // trenutak isteka roka (mesec bodova = mesec roka)
+        penalizedUids = targets;
+        for (const uid of targets) {
+          await db.collection("activity").doc(`pen-${x.id}-${uid}`).set({
+            taskId: x.id, taskTitle: d.title || "", type: "penalty", actorId: uid, actorName: workers.get(uid).name,
+            at, from: "", to: "-2", pushed: true,
+            details: d.assignedTo ? "−2 boda: lično dodeljen zadatak nije urađen do roka" : "−2 boda: slobodan zadatak nije urađen do roka (svi radnici)",
+          });
+        }
+        log(`Kazna (−2): „${d.title}” — ${targets.length} radnika.`);
+      }
+      await x.ref.update({ penaltyChecked: ymd, penalized: penalizedUids.length > 0, penalizedUids });
     }
   }
 
