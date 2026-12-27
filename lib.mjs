@@ -7,6 +7,7 @@
 //   3. novi slobodni zadaci: svim radnicima (zakazani tek kad dođe zakazano vreme) (hitan: poseban naslov; hitan dodeljen: „Hitan zadatak“ samo tom radniku)
 //   4. admin: radnik je preuzeo ili završio zadatak: svim adminima (osim onoga ko je to uradio)
 //   5. admin: radnik je ostavio komentar (pitanje): svim adminima
+//   9. radnik: lider je ocenio završen zadatak (obaveštenje `rating`, vodi na zadatak)
 //   6. ponavljajući zadaci: u izabrane dane i sate pravi se novi zadatak (kolekcija `recurring`)
 //   8. kazna: minus 2 boda kad zadatak nije urađen do roka (slobodan: svi radnici, lično dodeljen: samo zadužen)
 //   7. mali podsetnik radniku ako zadatak nije završen 3 dana po prispeću (upis u istoriju)
@@ -39,6 +40,7 @@ const NOTIF_TEXT = {
   followup: () => "Mali podsetnik za zadatak",
   assigned: (n) => `${n} vam je dodelio/la zadatak`,
   comment: (n) => `${n} je komentarisao/la`,
+  rating: (n) => `${n} vam je dao/la ocenu`,
   reopened: (n) => `${n} je vratio/la zadatak u rad`,
 };
 
@@ -112,7 +114,7 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
       if (!start || now - start < 3 * DAY) continue;
       await x.ref.update({ remindedAt: stamp }); // prvo oznaka, da se ne pošalje dvaput
       await db.collection("notifications").add({
-        toUid: d.assignedTo, fromUid: "", fromName: "Radni zadaci", type: "followup", taskId: x.id, taskTitle: d.title || "", at: stamp, read: false,
+        toUid: d.assignedTo, fromUid: "", fromName: "Tasklon", type: "followup", taskId: x.id, taskTitle: d.title || "", at: stamp, read: false,
       });
       await db.collection("activity").add({
         taskId: x.id, taskTitle: d.title || "", type: "reminder", actorId: "system-reminder", actorName: "Podsetnik",
@@ -186,7 +188,7 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
   for (const { doc, d } of pending) {
     // Zastarelo: zadatak je obrisan ili završen (komentar na završenom zadatku ostaje važan)
     const st = (await taskInfo(d.taskId)).status;
-    if (st === "deleted" || (st === "done" && d.type !== "comment")) continue;
+    if (st === "deleted" || (st === "done" && d.type !== "comment" && d.type !== "rating")) continue;
     // Hitan zadatak dodeljen radniku dobija posebno obaveštenje
     const urgent = d.type === "assigned" && (await isUrgentTask(d.taskId));
     poolNotif.set(d.toUid, [...(poolNotif.get(d.toUid) || []), { urgent }]);
@@ -196,7 +198,7 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
       title: urgent ? "🔴 Hitan zadatak" : NOTIF_TEXT[d.type](d.fromName || "Admin"),
       body: urgent ? `Dodeljen je vama: ${d.taskTitle || ""}` : d.type === "followup" ? `${d.taskTitle || ""}. ${FOLLOWUP_HINT}` : d.taskTitle || "",
       tag: doc.id, taskId: d.taskId, mark: { ref: doc.ref, data: { pushed: true } }, group: { urgent },
-      open: d.type === "comment", // samo komentar vodi do zadatka, ostalo samo otvara aplikaciju
+      open: d.type === "comment" || d.type === "rating", // komentar i ocena vode do zadatka, ostalo samo otvara aplikaciju
     });
   }
 
