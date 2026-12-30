@@ -75,6 +75,10 @@ export async function run({ db, fcm, Timestamp, now = Date.now(), log = console.
     if (d.active === false || !Array.isArray(d.days) || !d.days.includes(bn.dow)) continue;
     if (d.lastRunDate === bn.date || String(d.time || "08:00") > bn.hm) continue;
     await r.ref.update({ lastRunDate: bn.date }); // prvo oznaka, da se zadatak ne napravi dvaput
+    // Prethodni zadatak iz ovog ponavljanja još nije urađen: ne pravi se novi (nema duplih zadataka i lakih bodova)
+    const prev = await db.collection("tasks").where("fromRecurring", "==", r.id).get();
+    let openPrev = false; prev.forEach((x) => { if (x.data().status !== "done") openPrev = true; });
+    if (openPrev) { log(`Ponavljanje: „${d.title}” preskočeno, prethodni zadatak nije urađen.`); continue; }
     const assigned = d.assignmentType !== "volunteer";
     if (assigned) { // zaduženi radnik mora još da postoji i bude aktivan
       const u = await db.collection("users").doc(d.assignedTo || "-").get();
